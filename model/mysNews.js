@@ -6,6 +6,7 @@ import common from "../../../lib/common/common.js"
 import gsCfg from "../model/gsCfg.js"
 import YAML from "yaml"
 import fs from "fs"
+import { randomUUID } from "node:crypto"
 
 let emoticon
 
@@ -555,37 +556,55 @@ export default class MysNews extends base {
     if (!this.pushGroup[groupId]) this.pushGroup[groupId] = 0
     if (this.pushGroup[groupId] >= this.maxNum) return
 
-    let sended = await redis.get(`${this.key}${botId}:${groupId}:${postId}`)
-    if (sended) return
-
-    let game = this.game(gid)
+    const game = this.game(gid)
     // 判断是否存在群关系
-    this.e.group = Bot[botId]?.pickGroup(groupId)
-    if (!this.e.group) {
+    const group = Bot[botId]?.pickGroup(groupId)
+    if (!group) {
       logger.mark(`[米游社${game}${typeName}推送] 群${botId}:${groupId}未关联`)
       return
     }
 
-    if (!this[postId]) {
-      const param = await this.newsDetail(postId, gid)
+    const key = `${this.key}${botId}:${groupId}:${postId}`
+    const token = randomUUID()
+    if (!(await redis.set(key, token, { NX: true, EX: 300 }))) return
 
-      logger.mark(`[米游社${game}${typeName}推送] ${param.data.post.subject}`)
+    // 渲染或等待期间锁可能过期，续期和释放前都要原子校验归属。
+    const setPushTTL = seconds =>
+      redis.eval(
+        `if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+         return redis.call("EXPIRE", KEYS[1], ARGV[2])`,
+        { keys: [key], arguments: [token, String(seconds)] },
+      )
 
-      this[postId] = {
-        img: await this.render(param),
-        title: param.data.post.subject,
+    let sent = false
+    try {
+      this.e.group = group
+      if (!this[postId]) {
+        const param = await this.newsDetail(postId, gid)
+        if (!param?.data?.post) return
+
+        const title = param.data.post.subject
+        logger.mark(`[米游社${game}${typeName}推送] ${title}`)
+        const img = await this.render(param)
+        if (!img || (Array.isArray(img) && !img.length)) return
+        this[postId] = { img, title }
       }
-    }
 
-    this.pushGroup[groupId]++
-    await redis.set(`${this.key}${botId}:${groupId}:${postId}`, "1", { EX: 3600 * 10 })
-    // 随机延迟10-90秒
-    await common.sleep(lodash.random(10000, 90000))
-    const msg = await this.replyMsg(
-      this[postId].img,
-      `${game}${typeName}推送：${this[postId].title}`,
-    )
-    return this.e.group.sendMsg(msg)
+      // 随机延迟10-90秒
+      await common.sleep(lodash.random(10000, 90000))
+      const { img, title } = this[postId]
+      const msg = await this.replyMsg(img, `${game}${typeName}推送：${title}`)
+      if (!msg || !(await setPushTTL(3600 * 10))) return
+
+      const result = await group.sendMsg(msg)
+      if (result !== false) {
+        sent = true
+        this.pushGroup[groupId]++
+      }
+      return result
+    } finally {
+      if (!sent) await setPushTTL(0)
+    }
   }
 
   game(gid) {
